@@ -75,7 +75,18 @@ class EnvDClient:
         msg = _ACTION_MSG.pack(1, self._seq, buttons_mask & 0xFFFF, lx, ly, rx, ry)
         self._seq += 1
         # sendall is thread-safe enough for our use (single writer in user thread)
-        self._sock.sendall(msg)
+        try:
+            self._sock.sendall(msg)
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            # Mark as stopped so waiters wake up, then raise a clearer error.
+            with self._lock:
+                if self._rx_error is None:
+                    self._rx_error = f"send_failed: {type(e).__name__}: {e}".strip(": ")
+                self._stop = True
+                self._cv.notify_all()
+            raise RuntimeError(
+                "envd disconnected while sending action; check nitrogen_envd logs (capture errors, window lost)"
+            ) from e
 
     def _rx_loop(self) -> None:
         try:

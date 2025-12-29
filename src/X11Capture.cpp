@@ -12,11 +12,53 @@
 
 namespace nitrogen_linux {
 
+namespace {
+
+struct XErrInfo {
+  bool has = false;
+  int error_code = 0;
+  int request_code = 0;
+  int minor_code = 0;
+  unsigned long resourceid = 0;
+};
+
+// Xlib error handlers are global to the process. We keep state in TLS so we can
+// attribute errors to the capture call that triggered them.
+thread_local XErrInfo* g_tls_xerr = nullptr;
+
+int x11_error_handler(Display*, XErrorEvent* ev) {
+  if (g_tls_xerr && ev) {
+    g_tls_xerr->has = true;
+    g_tls_xerr->error_code = ev->error_code;
+    g_tls_xerr->request_code = ev->request_code;
+    g_tls_xerr->minor_code = ev->minor_code;
+    g_tls_xerr->resourceid = ev->resourceid;
+  }
+  // Returning 0 tells Xlib we've handled it; do not abort the process.
+  return 0;
+}
+
+const char* xerr_name(int code) {
+  switch (code) {
+    case BadMatch:
+      return "BadMatch";
+    case BadDrawable:
+      return "BadDrawable";
+    case BadWindow:
+      return "BadWindow";
+    default:
+      return "XError";
+  }
+}
+
+}  // namespace
+
 struct X11Capture::Impl {
   Display* dpy = nullptr;
   ::Window window = 0;
   CaptureConfig cfg{};
   WindowInfo info{};
+  bool error_handler_installed = false;
 
   struct BestWin {
     ::Window w = 0;
@@ -207,6 +249,11 @@ struct X11Capture::Impl {
       }
     }
 
+    if (!error_handler_installed) {
+      XSetErrorHandler(&x11_error_handler);
+      error_handler_installed = true;
+    }
+
     // If the provided window is a wrapper (InputOnly/tiny), pick a better capture target.
     // First try within its subtree.
     ::Window chosen = w;
@@ -275,14 +322,35 @@ struct X11Capture::Impl {
       throw std::runtime_error("XGetWindowAttributes failed");
     }
 
+    if (attrs.c_class != InputOutput) {
+      throw std::runtime_error("target window is not InputOutput (non-drawable)");
+    }
+    if (attrs.map_state != IsViewable) {
+      throw std::runtime_error("target window is not viewable (unmapped/hidden)");
+    }
+
     const int src_w = attrs.width;
     const int src_h = attrs.height;
     if (src_w <= 0 || src_h <= 0) {
       throw std::runtime_error("window size invalid");
     }
 
+    // XGetImage may trigger an async XError (BadMatch/BadDrawable) which would
+    // normally terminate the process. Capture it and turn it into an exception.
+    XErrInfo xerr;
+    g_tls_xerr = &xerr;
+    XSync(dpy, False);
     XImage* img = XGetImage(dpy, window, 0, 0, static_cast<unsigned int>(src_w),
                             static_cast<unsigned int>(src_h), AllPlanes, ZPixmap);
+    XSync(dpy, False);
+    g_tls_xerr = nullptr;
+
+    if (xerr.has) {
+      if (img) XDestroyImage(img);
+      throw std::runtime_error(std::string("XGetImage XError: ") + xerr_name(xerr.error_code) +
+                               " req=" + std::to_string(xerr.request_code) +
+                               " minor=" + std::to_string(xerr.minor_code));
+    }
     if (!img || !img->data) {
       if (img) XDestroyImage(img);
       throw std::runtime_error("XGetImage failed");
