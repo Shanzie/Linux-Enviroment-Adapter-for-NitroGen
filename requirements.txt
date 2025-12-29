@@ -2,3 +2,7 @@ Pillow>=10
 numpy>=1.26
 pyzmq>=25
 # gymnasium is optional; this repo's GamepadEnvLinux doesn't require it at runtime
+
+# Optional (only needed for OCR-based UI detection):
+# - also requires system package: tesseract-ocr
+pytesseract>=0.3.10

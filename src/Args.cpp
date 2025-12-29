@@ -54,7 +54,10 @@ static int parse_i32(const std::string& s) {
       << "  --fps N                  capture rate (default 30); 0 = unthrottled\n"
       << "  --backend auto|x11|spectacle   default auto\n"
       << "  --spectacle-mode activewindow|windowundercursor|fullscreen|currentmonitor\n"
-      << "  --no-uinput              disable virtual gamepad output\n";
+      << "  --no-uinput              disable virtual gamepad output\n"
+      << "  --ban-buttons CSV         force these buttons OFF (e.g. 'START,SELECT' or 'START,BACK')\n"
+      << "  --ban-buttons-mask U16    force these bits OFF (decimal or 0x...)\n"
+      << "  --log-buttons             log button edge changes (debug)\n";
   std::exit(code);
 }
 
@@ -101,6 +104,51 @@ EnvDArgs parse_envd_args(int argc, char** argv) {
       out.fps = parse_i32(require_value("--fps"));
     } else if (arg == "--no-uinput") {
       out.enable_uinput = false;
+    } else if (arg == "--ban-buttons-mask") {
+      out.ban_buttons_mask = parse_u16(require_value("--ban-buttons-mask"));
+    } else if (arg == "--ban-buttons") {
+      auto csv = require_value("--ban-buttons");
+      // Accept a small set of tokens that match the Python adapter.
+      auto to_bit = [&](const std::string& tok) -> int {
+        if (tok == "DPAD_UP") return 0;
+        if (tok == "DPAD_DOWN") return 1;
+        if (tok == "DPAD_LEFT") return 2;
+        if (tok == "DPAD_RIGHT") return 3;
+        if (tok == "SOUTH") return 4;
+        if (tok == "EAST") return 5;
+        if (tok == "WEST") return 6;
+        if (tok == "NORTH") return 7;
+        if (tok == "LEFT_SHOULDER" || tok == "LB") return 8;
+        if (tok == "RIGHT_SHOULDER" || tok == "RB") return 9;
+        if (tok == "LEFT_TRIGGER" || tok == "LT") return 10;
+        if (tok == "RIGHT_TRIGGER" || tok == "RT") return 11;
+        if (tok == "LEFT_THUMB" || tok == "L3") return 12;
+        if (tok == "RIGHT_THUMB" || tok == "R3") return 13;
+        if (tok == "START") return 14;
+        // We expose bit15 as BTN_SELECT, but Python calls it BACK/SELECT.
+        if (tok == "SELECT" || tok == "BACK") return 15;
+        return -1;
+      };
+
+      size_t start = 0;
+      while (start < csv.size()) {
+        size_t end = csv.find(',', start);
+        if (end == std::string::npos) end = csv.size();
+        std::string tok = csv.substr(start, end - start);
+        // trim
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.erase(tok.begin());
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.pop_back();
+        if (!tok.empty()) {
+          int bit = to_bit(tok);
+          if (bit < 0) {
+            throw std::runtime_error("unknown token in --ban-buttons: " + tok);
+          }
+          out.ban_buttons_mask = static_cast<uint16_t>(out.ban_buttons_mask | static_cast<uint16_t>(1U << bit));
+        }
+        start = end + 1;
+      }
+    } else if (arg == "--log-buttons") {
+      out.log_buttons = true;
     } else if (arg == "--backend") {
       auto v = require_value("--backend");
       if (v == "auto") {

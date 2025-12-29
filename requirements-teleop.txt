@@ -1,0 +1,7 @@
+# Optional deps for teleop recording (mirroring a physical controller via /dev/input/event*)
+#
+# Note: evdev is a compiled extension. On Fedora you likely need:
+#   sudo dnf install -y gcc python3-devel
+# If you're using a non-system Python (e.g. 3.14), install matching *-devel headers.
+
+evdev>=1.6

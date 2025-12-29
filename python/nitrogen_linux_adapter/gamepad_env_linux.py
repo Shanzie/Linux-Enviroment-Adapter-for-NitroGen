@@ -87,6 +87,7 @@ class GamepadEnvLinux:
     def __init__(self, cfg: GamepadEnvLinuxConfig):
         self.cfg = cfg
         self._c = EnvDClient(cfg.envd_host, cfg.envd_port)
+        self._last_obs_frame_id = self._c.latest_frame_id()
 
     @property
     def image_width(self) -> int:
@@ -101,23 +102,34 @@ class GamepadEnvLinux:
 
     def reset(self, *args: Any, **kwargs: Any) -> Tuple[Image.Image, Dict[str, Any]]:
         # Capture a first frame so reset() is Gym-friendly.
-        obs = self._c.recv_frame_pil()
+        obs, fid = self._c.wait_for_new_frame_pil(self._last_obs_frame_id, timeout_s=10.0)
+        self._last_obs_frame_id = fid
         return obs, {}
 
-    def step(self, action: Dict[str, Any]):
+    def observe(self, wait_new: bool = True, timeout_s: float = 5.0) -> Image.Image:
+        if wait_new:
+            obs, fid = self._c.wait_for_new_frame_pil(self._last_obs_frame_id, timeout_s=timeout_s)
+            self._last_obs_frame_id = fid
+            return obs
+        obs = self._c.get_latest_frame_pil()
+        if obs is None:
+            obs, fid = self._c.wait_for_new_frame_pil(self._last_obs_frame_id, timeout_s=timeout_s)
+            self._last_obs_frame_id = fid
+            return obs
+        return obs
+
+    def apply_action(self, action: Dict[str, Any]) -> None:
+        """Send an action without blocking for a new observation."""
         buttons = 0
         for name, bit in _BUTTON_BITS.items():
             if name in action and _btn_from_action(action, name):
                 buttons |= 1 << bit
 
-        # Sticks (int16-ish)
         lx = _axis_from_action(action, "AXIS_LEFTX")
         ly = _axis_from_action(action, "AXIS_LEFTY")
         rx = _axis_from_action(action, "AXIS_RIGHTX")
         ry = _axis_from_action(action, "AXIS_RIGHTY")
 
-        # Optional analog triggers from other codepaths: if provided as 0..255 arrays, treat >0 as pressed.
-        # (NitroGen BUTTON_ACTION_TOKENS uses LEFT_TRIGGER/RIGHT_TRIGGER as digital probabilities.)
         lt = action.get("TRIGGER_LEFT", None)
         rt = action.get("TRIGGER_RIGHT", None)
         if lt is not None:
@@ -132,5 +144,10 @@ class GamepadEnvLinux:
                 buttons |= 1 << _BUTTON_BITS["RIGHT_TRIGGER"]
 
         self._c.send_action_raw(buttons, lx, ly, rx, ry)
-        obs = self._c.recv_frame_pil()
+
+    def step(self, action: Dict[str, Any]):
+        # Backward-compatible step() API: apply action, then return the latest observation.
+        # We do NOT block for a new frame here; use observe(wait_new=True) when you need it.
+        self.apply_action(action)
+        obs = self.observe(wait_new=False)
         return obs, 0.0, False, False, {}

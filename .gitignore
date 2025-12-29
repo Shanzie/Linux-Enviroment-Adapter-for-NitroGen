@@ -1,6 +1,11 @@
 build/
 .cache/
 .vscode/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
 *.o
 *.a
 *.so
@@ -10,3 +15,13 @@ build/
 
 # Local reference paper (do not commit)
 nitrogen.pdf
+
+# Local machine commands / absolute paths
+launch-commands.md
+agents.md
+
+# Walkthrough notes (local / not for commit)
+docs/RE3-Text-Walkthrough.md
+
+# Local run recordings / failure segments
+runs/

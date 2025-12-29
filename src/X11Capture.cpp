@@ -18,6 +18,13 @@ struct X11Capture::Impl {
   CaptureConfig cfg{};
   WindowInfo info{};
 
+  struct BestWin {
+    ::Window w = 0;
+    int area = -1;
+    int width = 0;
+    int height = 0;
+  };
+
   static std::string get_window_title(Display* d, ::Window w) {
     Atom net_wm_name = XInternAtom(d, "_NET_WM_NAME", False);
     Atom utf8 = XInternAtom(d, "UTF8_STRING", False);
@@ -78,6 +85,120 @@ struct X11Capture::Impl {
     return found;
   }
 
+  static void pick_best_viewable_inputoutput(Display* d, ::Window root, BestWin& best) {
+    XWindowAttributes attrs;
+    if (!XGetWindowAttributes(d, root, &attrs)) {
+      return;
+    }
+
+    // Prefer real drawable windows.
+    // Many toolkits create tiny wrapper or InputOnly windows (e.g. AppImage runners);
+    // capturing those will fail with BadMatch on XGetImage.
+    const bool ok_class = (attrs.c_class == InputOutput);
+    const bool ok_viewable = (attrs.map_state == IsViewable);
+    const int w = attrs.width;
+    const int h = attrs.height;
+    const int area = (w > 0 && h > 0) ? (w * h) : -1;
+    if (ok_class && ok_viewable && area > best.area) {
+      best.w = root;
+      best.area = area;
+      best.width = w;
+      best.height = h;
+    }
+
+    ::Window parent;
+    ::Window* children = nullptr;
+    unsigned int nchildren = 0;
+    ::Window real_root = root;
+    if (!XQueryTree(d, root, &real_root, &parent, &children, &nchildren)) {
+      return;
+    }
+
+    for (unsigned int i = 0; i < nchildren; ++i) {
+      pick_best_viewable_inputoutput(d, children[i], best);
+    }
+    if (children) XFree(children);
+  }
+
+  static std::optional<long> get_window_pid(Display* d, ::Window w) {
+    Atom pid_atom = XInternAtom(d, "_NET_WM_PID", True);
+    if (pid_atom == None) {
+      return std::nullopt;
+    }
+
+    Atom actual_type = None;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* prop = nullptr;
+    const int rc = XGetWindowProperty(
+        d,
+        w,
+        pid_atom,
+        0,
+        1,
+        False,
+        AnyPropertyType,
+        &actual_type,
+        &actual_format,
+        &nitems,
+        &bytes_after,
+        &prop);
+    if (rc != Success || !prop || nitems < 1) {
+      if (prop) XFree(prop);
+      return std::nullopt;
+    }
+    long pid = 0;
+    // Typically CARDINAL (32-bit). Be defensive.
+    if (actual_format == 32) {
+      pid = *reinterpret_cast<long*>(prop);
+    } else if (actual_format == 16) {
+      pid = *reinterpret_cast<unsigned short*>(prop);
+    } else if (actual_format == 8) {
+      pid = *reinterpret_cast<unsigned char*>(prop);
+    }
+    XFree(prop);
+    if (pid <= 0) {
+      return std::nullopt;
+    }
+    return pid;
+  }
+
+  static void pick_best_viewable_inputoutput_by_pid(Display* d, ::Window root, long pid, BestWin& best) {
+    // Traverse full window tree starting at root.
+    // Prefer windows with matching _NET_WM_PID.
+    XWindowAttributes attrs;
+    if (XGetWindowAttributes(d, root, &attrs)) {
+      const bool ok_class = (attrs.c_class == InputOutput);
+      const bool ok_viewable = (attrs.map_state == IsViewable);
+      const int w = attrs.width;
+      const int h = attrs.height;
+      const int area = (w > 0 && h > 0) ? (w * h) : -1;
+      if (ok_class && ok_viewable && area > best.area) {
+        auto wp = get_window_pid(d, root);
+        if (wp.has_value() && *wp == pid) {
+          best.w = root;
+          best.area = area;
+          best.width = w;
+          best.height = h;
+        }
+      }
+    }
+
+    ::Window parent;
+    ::Window* children = nullptr;
+    unsigned int nchildren = 0;
+    ::Window real_root = root;
+    if (!XQueryTree(d, root, &real_root, &parent, &children, &nchildren)) {
+      return;
+    }
+
+    for (unsigned int i = 0; i < nchildren; ++i) {
+      pick_best_viewable_inputoutput_by_pid(d, children[i], pid, best);
+    }
+    if (children) XFree(children);
+  }
+
   void open_window(::Window w, CaptureConfig c) {
     if (!dpy) {
       dpy = XOpenDisplay(nullptr);
@@ -86,7 +207,28 @@ struct X11Capture::Impl {
       }
     }
 
-    window = w;
+    // If the provided window is a wrapper (InputOnly/tiny), pick a better capture target.
+    // First try within its subtree.
+    ::Window chosen = w;
+    BestWin best;
+    pick_best_viewable_inputoutput(dpy, w, best);
+    if (best.w != 0) {
+      chosen = best.w;
+    } else {
+      // If the real drawable isn't a child (common with AppImage runners / wrapper windows),
+      // fall back to selecting the largest viewable window belonging to the same PID.
+      auto pid = get_window_pid(dpy, w);
+      if (pid.has_value()) {
+        BestWin best_pid;
+        ::Window root = DefaultRootWindow(dpy);
+        pick_best_viewable_inputoutput_by_pid(dpy, root, *pid, best_pid);
+        if (best_pid.w != 0) {
+          chosen = best_pid.w;
+        }
+      }
+    }
+
+    window = chosen;
     cfg = c;
 
     XWindowAttributes attrs;

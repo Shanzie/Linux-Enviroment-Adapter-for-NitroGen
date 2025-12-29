@@ -34,6 +34,14 @@ struct EnvDArgs {
 
   bool enable_uinput = true;
 
+  // Safety: force certain button bits OFF before injecting via uinput.
+  // Bit numbering matches the TCP protocol / Python mapping:
+  // 0..3 dpad, 4..7 face, 8..11 shoulders+triggers, 12..13 thumbs, 14 start, 15 select/back.
+  uint16_t ban_buttons_mask = 0;
+
+  // Debug: log button edge changes received from the client.
+  bool log_buttons = false;
+
   CaptureBackend backend = CaptureBackend::Auto;
   // Only used when backend is Spectacle or Auto falls back to Spectacle.
   // Default chosen to minimize friction on KDE Wayland.
