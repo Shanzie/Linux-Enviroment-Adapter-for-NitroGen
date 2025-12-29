@@ -1,0 +1,12 @@
+build/
+.cache/
+.vscode/
+*.o
+*.a
+*.so
+*.out
+*.log
+*.ppm
+
+# Local reference paper (do not commit)
+nitrogen.pdf
