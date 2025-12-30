@@ -15,6 +15,9 @@ from nitrogen_linux_adapter.nitrogen_zmq import NitroGenZmqClient
 from nitrogen_linux_adapter.coach.re3_coach import RE3Coach
 from nitrogen_linux_adapter.coach.types import CoachConfig
 from nitrogen_linux_adapter.coach.ocr_ui import OcrEngine, OcrResult
+from nitrogen_linux_adapter.coach.progress_engine import ProgressEngine, ProgressEngineConfig, ProgressSummary
+from nitrogen_linux_adapter.coach.controller import CoachController, CoachControllerConfig
+from nitrogen_linux_adapter.coach.skills import SkillConfig
 from nitrogen_linux_adapter.coach.walkthrough_planner import (
     WalkthroughPlanner,
     dump_default_milestones,
@@ -146,17 +149,31 @@ def pred_to_action_dict(
     return a
 
 
-def _apply_bans_inplace(action: Dict[str, Any], ban_buttons: Set[str]) -> None:
+def _apply_bans_inplace(action: Dict[str, Any], ban_buttons: Set[str]) -> Set[str]:
+    """Force banned controls to zero.
+
+    Returns the set of control names that were actually non-zero and got suppressed.
+    """
+    hits: Set[str] = set()
     if not ban_buttons:
-        return
+        return hits
+
     for name in ban_buttons:
+        if name in action and int(action.get(name, 0) or 0) != 0:
+            hits.add(name)
         if name in action:
             action[name] = 0
+
     # Triggers can arrive via either the digital token or the TRIGGER_* analog key.
     if "LEFT_TRIGGER" in ban_buttons and "TRIGGER_LEFT" in action:
+        if int(action.get("TRIGGER_LEFT", 0) or 0) != 0:
+            hits.add("TRIGGER_LEFT")
         action["TRIGGER_LEFT"] = 0
     if "RIGHT_TRIGGER" in ban_buttons and "TRIGGER_RIGHT" in action:
+        if int(action.get("TRIGGER_RIGHT", 0) or 0) != 0:
+            hits.add("TRIGGER_RIGHT")
         action["TRIGGER_RIGHT"] = 0
+    return hits
 
 
 class _LineRunCompressor:
@@ -258,8 +275,11 @@ def main() -> int:
         "--coach",
         type=str,
         default="off",
-        choices=["off", "re3"],
-        help="Optional rule-based coach layer. 're3' helps reduce menu thrash/spinning.",
+        choices=["off", "re3", "general"],
+        help=(
+            "Optional coach layer. 'general' enables the Phase-1 game-agnostic coach (progress engine + skills + 3-mode controller). "
+            "'re3' enables legacy RE3 heuristics (can still use progress engine for stuck detection)."
+        ),
     )
     ap.add_argument(
         "--coach-cancel",
@@ -300,6 +320,39 @@ def main() -> int:
         "--coach-verbose",
         action="store_true",
         help="Print coach decisions when applied.",
+    )
+
+    # General coach tuning (Phase 1)
+    ap.add_argument(
+        "--coach-default-mode",
+        type=str,
+        default="constrained",
+        choices=["free", "constrained"],
+        help="Default controller mode for --coach general.",
+    )
+    ap.add_argument(
+        "--coach-forward-bias",
+        type=float,
+        default=0.10,
+        help="Forward bias applied in constrained mode when mostly idle.",
+    )
+    ap.add_argument(
+        "--coach-max-right",
+        type=float,
+        default=0.55,
+        help="Clamp magnitude for right stick axes in constrained mode (normalized 0..1).",
+    )
+    ap.add_argument(
+        "--coach-right-scale",
+        type=float,
+        default=0.65,
+        help="Scale right stick in constrained mode (normalized multiplier).",
+    )
+    ap.add_argument(
+        "--coach-override-cooldown",
+        type=float,
+        default=0.8,
+        help="Minimum seconds between override bursts.",
     )
     ap.add_argument(
         "--ocr",
@@ -373,7 +426,7 @@ def main() -> int:
         "--stuck-seconds",
         type=float,
         default=10.0,
-        help="If frames don't change for this long, trigger a small nudge.",
+        help="If frames don't change for this long, trigger recovery (nudge/skill).",
     )
     ap.add_argument(
         "--stuck-threshold",
@@ -478,6 +531,9 @@ def main() -> int:
 
     def _red(s: str) -> str:
         return _c(s, "31")
+
+    def _green(s: str) -> str:
+        return _c(s, "32")
 
     mhost, mport_s = args.model.split(":")
     ehost, eport_s = args.envd.split(":")
@@ -585,6 +641,10 @@ def main() -> int:
     last_ocr_query = ""
     stuck_events = 0
 
+    # Phase-1 progress engine (used by --coach general, and optionally to drive stuck recovery).
+    progress_engine: Optional[ProgressEngine] = None
+    last_progress: Optional[ProgressSummary] = None
+
     last_state = None
     if pmem is not None:
         sig0 = pmem.observe(obs)
@@ -593,6 +653,7 @@ def main() -> int:
             recorder.log_event({"type": "state", "t": 0, "state": last_state, "novel": bool(sig0.novel)})
 
     coach: Optional[RE3Coach] = None
+    controller: Optional[CoachController] = None
     if args.coach == "re3":
         coach_cfg = CoachConfig(
             buttons_threshold=float(args.buttons_threshold),
@@ -612,11 +673,104 @@ def main() -> int:
         if args.coach_verbose:
             print(f"Coach enabled: re3 cfg={coach.debug_config()}")
 
+    if args.coach in ("general", "re3"):
+        progress_engine = ProgressEngine(
+            ProgressEngineConfig(
+                vec_size=64,
+                stuck_seconds=float(args.stuck_seconds),
+                stuck_threshold_mad=float(args.stuck_threshold),
+            )
+        )
+        # Seed progress summary.
+        last_progress = progress_engine.update(obs, ocr=last_ocr, right_mag=0.0)
+
+    if args.coach == "general":
+        # Controller tick rate should match how often we call env.apply_action().
+        tick_hz = float(args.action_hz) if float(args.action_hz) > 0 else 12.0
+        skill_cfg = SkillConfig(
+            confirm_button=str(args.coach_confirm),
+            cancel_button=str(args.coach_cancel),
+            ticks_per_second=tick_hz,
+        )
+        controller_cfg = CoachControllerConfig(
+            default_mode=str(args.coach_default_mode),
+            max_right_x=float(args.coach_max_right),
+            max_right_y=float(args.coach_max_right),
+            right_scale=float(args.coach_right_scale),
+            forward_bias=float(args.coach_forward_bias),
+            suppress_menu_buttons_csv=str(args.coach_menu_buttons),
+            override_cooldown_s=float(args.coach_override_cooldown),
+            yesno_policy=str(args.ocr_yesno_policy),
+            game_over_policy=str(args.ocr_game_over_policy),
+        )
+        controller = CoachController(controller_cfg, skill_cfg=skill_cfg)
+        if args.coach_verbose:
+            print(f"Coach enabled: general controller default_mode={controller_cfg.default_mode}")
+
     action_period_s = 0.0
     if args.action_hz and args.action_hz > 0:
         action_period_s = 1.0 / float(args.action_hz)
 
     coach_log = _LineRunCompressor(use_inplace=is_tty, update_every=30)
+
+    # Human-readable status messages (rate-limited).
+    last_human_s = 0.0
+    last_progress_score: Optional[int] = None
+    last_progress_scene: Optional[str] = None
+    last_progress_ui: Optional[str] = None
+    last_controller_mode: Optional[str] = None
+    last_controller_skill: Optional[str] = None
+
+    def _say(msg: str, *, color: str = "", reason_code: str = "") -> None:
+        nonlocal last_human_s
+        now = time.time()
+        # Avoid flooding: allow bursts only every ~0.7s.
+        if (now - last_human_s) < 0.7:
+            return
+        last_human_s = now
+        coach_log.finish_line()
+
+        prefix = ""
+        if reason_code:
+            prefix = f"[{reason_code}] "
+        msg = prefix + str(msg)
+
+        if color == "green":
+            print(_green(msg))
+        elif color == "yellow":
+            print(_yellow(msg))
+        elif color == "red":
+            print(_red(msg))
+        elif color == "cyan":
+            print(_cyan(msg))
+        else:
+            print(msg)
+
+    def _reason_text_for_ui(ui_kind: str) -> str:
+        ui_kind = (ui_kind or "").strip().lower()
+        if ui_kind == "yesno":
+            return "I see a YES/NO prompt. I'll choose the safe option."
+        if ui_kind == "game_over":
+            return "Looks like a GAME OVER screen. I'll try to continue/reset."
+        if ui_kind == "pause":
+            return "It looks paused. I'll try to unpause."
+        if ui_kind == "map":
+            return "Looks like a map screen. I'll back out."
+        if ui_kind == "inventory":
+            return "Looks like inventory. I'll back out."
+        return "UI seems active. I'll try to back out."
+
+    def _reason_text_for_stuck(stuck_mode: str) -> str:
+        sm = (stuck_mode or "").strip().lower()
+        if sm == "stuck_ui":
+            return "I'm stuck in UI. I'll try to back out."
+        if sm == "stuck_spin":
+            return "I'm turning in place. I'll push forward and reorient."
+        if sm == "stuck_loop":
+            return "I keep seeing the same scene. I'll backtrack and try a new route."
+        if sm == "stuck_geometry":
+            return "I'm not moving. I'll wiggle free and try again."
+        return "I'm stuck. I'll try a recovery move."
 
     for t in range(args.steps):
         if reset_each_plan:
@@ -733,14 +887,20 @@ def main() -> int:
             )
 
             # Extra safety: enforce bans even if later code modifies the action.
-            _apply_bans_inplace(act, ban_buttons)
+            ban_hits = _apply_bans_inplace(act, ban_buttons)
+            if ban_hits and args.coach_verbose:
+                coach_log.note(f"  [ban] suppressed={sorted(ban_hits)}")
 
+            out = None
             if coach is not None:
+                # Legacy RE3 shaper layer.
                 out = coach.transform(act, obs=obs, ocr=last_ocr)
                 act = out.action
 
                 # Coach may have modified the action; re-apply bans as a final guard.
-                _apply_bans_inplace(act, ban_buttons)
+                ban_hits2 = _apply_bans_inplace(act, ban_buttons)
+                if ban_hits2 and args.coach_verbose:
+                    coach_log.note(f"  [ban] suppressed={sorted(ban_hits2)}")
 
                 if args.coach_verbose and out.decisions:
                     reasons = [d.reason for d in out.decisions if d.applied]
@@ -748,32 +908,178 @@ def main() -> int:
                         line = f"  [coach] mode={out.mode} decisions={reasons}"
                         coach_log.note(line)
 
-                    # Extra explicit logging for inventory/map handling.
-                    inv_detected = False
-                    inv_src = None
-                    for d in out.decisions:
-                        if not d.applied:
-                            continue
-                        if d.reason in ("ocr_ui_close", "close_screen", "ui_close_hold"):
-                            ui = (d.details.get("ui") if isinstance(d.details, dict) else None)
-                            screen = (d.details.get("screen") if isinstance(d.details, dict) else None)
-                            why = (ui or screen or "")
-                            if why in ("inventory", "map"):
-                                inv_detected = True
-                                inv_src = d.reason
-                                break
+            # General controller (Phase 1): progress-aware constraints + skills.
+            controller_decisions = None
+            if controller is not None and progress_engine is not None:
+                # Right-stick magnitude for spin signature.
+                rx = float(np.asarray(act.get("AXIS_RIGHTX", 0)).reshape(-1)[0]) / 32767.0
+                ry = float(np.asarray(act.get("AXIS_RIGHTY", 0)).reshape(-1)[0]) / 32767.0
+                right_mag = float(np.sqrt(rx * rx + ry * ry))
 
-                    if inv_detected:
-                        coach_log.finish_line()
-                        st = coach.state
-                        msg = (
-                            "Inventory detected! "
-                            + f"source={inv_src} "
-                            + f"action=hold {coach_cfg.cancel_button} "
-                            + f"ui_close_remaining={getattr(st, 'ui_close_remaining', 0)} "
-                            + f"inv_cooldown={getattr(st, 'inventory_cooldown_remaining', 0)}"
+                # Update progress using the latest observation we have.
+                last_progress = progress_engine.update(obs, ocr=last_ocr, right_mag=right_mag)
+
+                # Human-readable progress status (only on meaningful changes).
+                if last_progress is not None:
+                    score = int(last_progress.progress_score)
+                    scene = str(last_progress.scene_hash)
+                    ui = str(last_progress.ui_kind) if last_progress.ui_present else ""
+                    if last_progress_score is None:
+                        last_progress_score = score
+                        last_progress_scene = scene
+                        last_progress_ui = ui
+                    else:
+                        progressed_any = bool(last_progress.new_scene_5s or last_progress.hist_spike or last_progress.ocr_changed)
+                        became_ok = (score >= 1) and (int(last_progress_score) < 1)
+                        ui_changed = (ui != (last_progress_ui or ""))
+                        scene_changed = (scene != (last_progress_scene or ""))
+                        if progressed_any or became_ok:
+                            reasons = []
+                            strong_reasons = []
+                            if last_progress.hist_spike:
+                                reasons.append("transition")
+                                strong_reasons.append("transition")
+                            if last_progress.new_scene_5s:
+                                reasons.append("new scene")
+                                # Only treat a new-scene hash as strong if motion is also non-trivial.
+                                if float(last_progress.motion_ema) >= 0.020:
+                                    strong_reasons.append("new scene")
+                            if last_progress.ocr_changed:
+                                reasons.append("text changed")
+                                if last_progress.ui_present:
+                                    strong_reasons.append("ui text")
+
+                            extra = f" ({', '.join(reasons)})" if reasons else ""
+
+                            if score >= 1 or bool(last_progress.progress_ok) or strong_reasons:
+                                _say(
+                                    f"Nice — that moved us forward{extra}. score={score} ui={ui or 'none'}",
+                                    color="green",
+                                    reason_code="progress",
+                                )
+                            else:
+                                # We saw *some* signal change, but it didn't look like real progress.
+                                _say(
+                                    f"I saw some signal flicker{extra}, but it doesn't look like real progress. score={score} ui={ui or 'none'}",
+                                    color="cyan",
+                                    reason_code="progress_uncertain",
+                                )
+                        elif ui_changed and ui:
+                            _say(
+                                _reason_text_for_ui(ui) + f" ui={ui}",
+                                color="yellow",
+                                reason_code=f"ui:{ui}",
+                            )
+                        elif scene_changed and score >= 1:
+                            _say(f"Scene changed. score={score}", color="green", reason_code="scene_change")
+
+                        last_progress_score = score
+                        last_progress_scene = scene
+                        last_progress_ui = ui
+
+                # If we are currently overriding, allow early interruption on progress events.
+                intr = controller.maybe_interrupt_on_progress(last_progress)
+                if intr is not None and args.coach_verbose:
+                    _say(
+                        f"I can stop overriding now — progress happened. skill={intr.details.get('skill')}",
+                        color="cyan",
+                        reason_code="override_interrupt_progress",
+                    )
+
+                # If progress engine says we're stuck, optionally prefer external hints.
+                ext_skill = None
+                ext_details: Dict[str, Any] = {}
+                if bool(last_progress.stuck_triggered):
+                    # Prefer progress-memory hint for this state.
+                    if pmem is not None and last_state is not None:
+                        choice = pmem.choose_nudge(last_state)
+                        if choice is not None:
+                            ext_skill, meta = choice
+                            ext_details.update({"pmem": {"state": last_state, "pick": ext_skill, **meta}})
+                    # Prefer retrieval-driven hints if enabled.
+                    if wt_index is not None and wt_hits:
+                        ext_skill, why = choose_nudge_from_hits(wt_hits)
+                        ext_details.update({"rag": {"nudge": ext_skill, **why}})
+                    elif planner is not None:
+                        ext_skill, pd = planner.on_stuck()
+                        ext_details.update({"planner": pd})
+
+                act, controller_decisions = controller.step(
+                    act,
+                    summary=last_progress,
+                    ocr=last_ocr,
+                    stuck_triggered=bool(last_progress.stuck_triggered),
+                    external_suggested_skill=ext_skill,
+                    external_skill_details=(ext_details if ext_details else None),
+                )
+
+                # Story-like narration for *why* we changed behavior (based on controller decisions).
+                if controller_decisions:
+                    for d in controller_decisions:
+                        if not getattr(d, "applied", False):
+                            continue
+                        r = str(getattr(d, "reason", ""))
+                        det = getattr(d, "details", {}) or {}
+                        if r == "override_request_ui":
+                            ui_kind = str(det.get("ui") or last_progress.ui_kind or "ui")
+                            skill = str(det.get("skill") or controller.active_skill() or "")
+                            _say(
+                                _reason_text_for_ui(ui_kind) + f" Next: {skill or 'resolve UI'}.",
+                                color="yellow",
+                                reason_code=f"override_ui:{ui_kind}",
+                            )
+                            break
+                        if r in ("override_request_stuck", "override_request_external"):
+                            sm = str(last_progress.stuck_mode or "stuck")
+                            skill = str(det.get("skill") or controller.active_skill() or "")
+                            _say(
+                                _reason_text_for_stuck(sm) + f" Next: {skill or 'recovery'}.",
+                                color="red",
+                                reason_code=f"override_stuck:{sm}",
+                            )
+                            break
+
+                # Human-readable controller status.
+                cm = str(controller.mode)
+                cs = str(controller.active_skill() or "")
+                if (cm != (last_controller_mode or "")):
+                    if cm == "override":
+                        _say(
+                            f"I'm taking over for a moment. skill={cs or 'unknown'}",
+                            color="yellow",
+                            reason_code="mode:override",
                         )
-                        print(_yellow(msg))
+                    elif cm == "constrained":
+                        _say(
+                            "I'll guide NitroGen a bit (anti-spin + forward bias).",
+                            color="cyan",
+                            reason_code="mode:constrained",
+                        )
+                    elif cm == "free":
+                        _say("Letting NitroGen drive freely.", color="cyan", reason_code="mode:free")
+                    last_controller_mode = cm
+
+                if cs and cs != (last_controller_skill or "") and cm == "override":
+                    _say(f"Doing: {cs}", color="yellow", reason_code="skill")
+                    last_controller_skill = cs
+
+                # If we requested an override due to stuck and we have progress memory enabled, start tracking.
+                if bool(last_progress.stuck_triggered) and pmem is not None and last_state is not None:
+                    # Best-effort: store whatever skill the controller is now running.
+                    sk = controller.active_skill()
+                    if sk:
+                        pmem.note_nudge_started(last_state, sk)
+
+                if last_progress is not None and bool(last_progress.stuck_triggered):
+                    # High-salience stuck message.
+                    skill = controller.active_skill() if controller is not None else None
+                    sm = str(last_progress.stuck_mode or "stuck")
+                    _say(
+                        _reason_text_for_stuck(sm)
+                        + f" stuck_mode={sm} score={int(last_progress.progress_score)} trying={skill or 'recovery'}",
+                        color="red",
+                        reason_code=f"stuck:{sm}",
+                    )
 
             if recorder is not None:
                 recorder.log_event(
@@ -793,16 +1099,38 @@ def main() -> int:
                         "ocr_signals": (last_ocr.signals.__dict__ if last_ocr is not None and last_ocr.ok else None),
                         "coach": (
                             {
-                                "mode": (out.mode if coach is not None else None),
+                                "mode": (out.mode if coach is not None and out is not None else None),
                                 "decisions": (
                                     [
                                         {"reason": d.reason, "details": d.details}
-                                        for d in (out.decisions if coach is not None else [])
+                                        for d in (out.decisions if coach is not None and out is not None else [])
                                         if d.applied
                                     ]
                                 ),
                             }
                             if coach is not None
+                            else None
+                        ),
+                        "controller": (
+                            {
+                                "mode": controller.mode,
+                                "skill": controller.active_skill(),
+                                "decisions": [
+                                    {"reason": d.reason, "details": d.details}
+                                    for d in (controller_decisions or [])
+                                    if d.applied
+                                ],
+                            }
+                            if controller is not None
+                            else None
+                        ),
+                        "progress": (
+                            {
+                                "score": (int(last_progress.progress_score) if last_progress is not None else None),
+                                "stuck_mode": (last_progress.stuck_mode if last_progress is not None else None),
+                                "ui": (last_progress.ui_kind if last_progress is not None and last_progress.ui_present else None),
+                            }
+                            if last_progress is not None
                             else None
                         ),
                     }
@@ -811,9 +1139,19 @@ def main() -> int:
                 env.apply_action(act)
 
                 # If coaching is enabled, refresh obs opportunistically (non-blocking)
-                # so a menu-escape macro can stop quickly when the UI closes.
-                if coach is not None:
+                # so override/constraints can react quickly.
+                if (coach is not None) or (controller is not None):
                     obs = env.observe(wait_new=False)
+
+                    # Update progress during action execution so we can interrupt overrides early.
+                    if progress_engine is not None:
+                        # Derive right stick magnitude from the action we are sending.
+                        rx = float(np.asarray(act.get("AXIS_RIGHTX", 0)).reshape(-1)[0]) / 32767.0
+                        ry = float(np.asarray(act.get("AXIS_RIGHTY", 0)).reshape(-1)[0]) / 32767.0
+                        right_mag = float(np.sqrt(rx * rx + ry * ry))
+                        last_progress = progress_engine.update(obs, ocr=last_ocr, right_mag=right_mag)
+                        if controller is not None:
+                            controller.maybe_interrupt_on_progress(last_progress)
 
                 # Prefer real pacing in Hz; keep --sleep as an extra delay knob.
                 if action_period_s > 0:
@@ -823,6 +1161,24 @@ def main() -> int:
 
         # Wait for at least one new frame before replanning.
         obs = env.observe(wait_new=True, timeout_s=10.0)
+
+        # Progress engine update (end-of-iteration).
+        if progress_engine is not None:
+            last_progress = progress_engine.update(obs, ocr=last_ocr, right_mag=0.0)
+            if recorder is not None:
+                recorder.log_event(
+                    {
+                        "type": "progress",
+                        "t": t,
+                        "score": int(last_progress.progress_score),
+                        "stuck_mode": last_progress.stuck_mode,
+                        "stuck": bool(last_progress.stuck_triggered),
+                        "scene": last_progress.scene_hash,
+                        "motion_ema": float(last_progress.motion_ema),
+                        "revisit_60s": int(last_progress.scene_revisit_60s),
+                        "ui": (last_progress.ui_kind if last_progress.ui_present else None),
+                    }
+                )
 
         # Recording: low-rate frames + ring buffer for failure dumps.
         if recorder is not None:
@@ -877,44 +1233,37 @@ def main() -> int:
                 except Exception:
                     pass
 
-        # Stuck detection (simple visual similarity over time).
-        now = time.time()
-        v = _img_vec(obs)
-        d = _mad(v, last_vec)
-        last_vec = v
-        if d > float(args.stuck_threshold):
-            last_motion_s = now
+        # Stuck detection + failure dumping.
+        if progress_engine is None:
+            # Legacy stuck detection (simple visual similarity over time).
+            now = time.time()
+            v = _img_vec(obs)
+            d = _mad(v, last_vec)
+            last_vec = v
+            if d > float(args.stuck_threshold):
+                last_motion_s = now
+            else:
+                if (now - last_motion_s) >= float(args.stuck_seconds):
+                    stuck_events += 1
+                    last_motion_s = now  # avoid retriggering every frame
+                    if recorder is not None:
+                        recorder.log_event({"type": "stuck", "t": t, "mad": d, "count": stuck_events})
         else:
-            if (now - last_motion_s) >= float(args.stuck_seconds):
+            # Progress-engine-driven stuck
+            if last_progress is not None and bool(last_progress.stuck_triggered):
                 stuck_events += 1
-                last_motion_s = now  # avoid retriggering every frame
                 if recorder is not None:
-                    recorder.log_event({"type": "stuck", "t": t, "mad": d, "count": stuck_events})
-
-                nudge = None
-                details: Dict[str, Any] = {"mad": d, "count": stuck_events}
-
-                # Prefer progress-memory hint for this state.
-                if pmem is not None and last_state is not None:
-                    choice = pmem.choose_nudge(last_state)
-                    if choice is not None:
-                        nudge, meta = choice
-                        details.update({"pmem": {"state": last_state, "pick": nudge, **meta}})
-                if planner is not None:
-                    # Prefer retrieval-driven nudges if enabled + we have hits.
-                    if wt_index is not None and wt_hits:
-                        nudge, why = choose_nudge_from_hits(wt_hits)
-                        details.update({"rag": {"nudge": nudge, **why}})
-                    else:
-                        nudge, pd = planner.on_stuck()
-                        details.update({"planner": pd})
-                if coach is not None and nudge:
-                    coach.trigger_nudge(nudge)
-                    if pmem is not None and last_state is not None:
-                        pmem.note_nudge_started(last_state, nudge)
-                    if args.coach_verbose:
-                        coach_log.finish_line()
-                        print(f"[stuck] triggering nudge={nudge} details={details}")
+                    recorder.log_event(
+                        {
+                            "type": "stuck",
+                            "t": t,
+                            "count": stuck_events,
+                            "score": int(last_progress.progress_score),
+                            "stuck_mode": last_progress.stuck_mode,
+                            "motion_ema": float(last_progress.motion_ema),
+                            "scene": last_progress.scene_hash,
+                        }
+                    )
 
                 if recorder is not None and stuck_events in (3, 6, 10):
                     # Auto-label hint (best-effort, scalable)
@@ -927,7 +1276,6 @@ def main() -> int:
                             auto_label = "stuck_yesno"
                         elif s.pause or s.map or s.item or s.equip:
                             auto_label = "stuck_in_menu"
-
                     seg = recorder.dump_failure_segment(
                         "stuck",
                         extra={
@@ -936,7 +1284,9 @@ def main() -> int:
                             "ocr_signals": (last_ocr.signals.__dict__ if last_ocr is not None and last_ocr.ok else None),
                             "ocr_text": (last_ocr.text[:200] if last_ocr is not None and last_ocr.ok and last_ocr.text else ""),
                             "state": last_state,
-                            **details,
+                            "progress_score": int(last_progress.progress_score),
+                            "stuck_mode": last_progress.stuck_mode,
+                            "scene": last_progress.scene_hash,
                         },
                     )
                     coach_log.finish_line()

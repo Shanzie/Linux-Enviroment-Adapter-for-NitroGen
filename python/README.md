@@ -45,6 +45,12 @@ source .venv/bin/activate
 python -m python.scripts.play_linux --model 127.0.0.1:5555 --envd 127.0.0.1:5556 --steps 1000
 ```
 
+## Coach architecture roadmap
+
+If you’re iterating on a higher-quality coach (progress engine, skill library, two-loop fast/slow design, multibox), see:
+
+- [docs/coach-architecture-plan.md](../docs/coach-architecture-plan.md)
+
 Notes:
 - Pickle over the network is unsafe for untrusted peers; assume localhost.
 - The Spectacle backend is slower than a native PipeWire backend; keep FPS modest (e.g., 5–15).
